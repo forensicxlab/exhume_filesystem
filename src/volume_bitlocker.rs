@@ -51,8 +51,8 @@ impl BitLockerLayer {
                 "BitLocker sector size must be a non-zero power of two".to_owned(),
             ));
         }
-        if partition_offset_bytes % u64::from(sector_size) != 0
-            || volume_len % u64::from(sector_size) != 0
+        if !partition_offset_bytes.is_multiple_of(u64::from(sector_size))
+            || !volume_len.is_multiple_of(u64::from(sector_size))
         {
             return Err(BitLockerLayerError::InvalidConfiguration(
                 "BitLocker partition offset and length must be sector-aligned".to_owned(),

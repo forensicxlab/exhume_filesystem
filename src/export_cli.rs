@@ -395,7 +395,10 @@ pub(crate) fn run_with_options(
         .map_err(|error| format!("cannot enumerate evidence backing files: {error}"))?;
     let backing_files = inspect_backing_files(&backing_paths)?;
     let (extent, partition_metadata) = resolve_extent(&body, &arguments.selector)?;
-    if arguments.chunk_size % extent.sector_size as usize != 0 {
+    if !arguments
+        .chunk_size
+        .is_multiple_of(extent.sector_size as usize)
+    {
         return Err(format!(
             "--chunk-size {} is not aligned to source sector size {}",
             arguments.chunk_size, extent.sector_size
@@ -951,11 +954,11 @@ impl ProgressPrinter {
     }
 
     fn update(&mut self, progress: &ExportProgress) {
-        let percent = if progress.total_bytes == 0 {
-            100
-        } else {
-            progress.completed_bytes.saturating_mul(100) / progress.total_bytes
-        };
+        let percent = progress
+            .completed_bytes
+            .saturating_mul(100)
+            .checked_div(progress.total_bytes)
+            .unwrap_or(100);
         let stage_changed = self.last_stage != Some(progress.stage);
         let time_elapsed = self.last_print.elapsed() >= Duration::from_secs(2);
         if !stage_changed

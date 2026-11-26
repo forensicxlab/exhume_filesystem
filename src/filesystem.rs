@@ -454,7 +454,7 @@ where
         let data = self
             .fs
             .read_file_slice(&self.file, at, want)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.cache_start = at;
         self.cache = data;
         Ok(())

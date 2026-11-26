@@ -43,6 +43,10 @@ impl Drop for KeyMaterial {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Evidence readers retain their inline public representation."
+)]
 pub enum ImageStream {
     Raw(BodySlice),
     BitLocker(BitLockerStream<BodySlice>),

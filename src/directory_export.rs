@@ -2373,13 +2373,17 @@ mod tests {
         let evidence = temp.path().join("evidence");
         host_fs::create_dir(&evidence).unwrap();
         host_fs::write(evidence.join("inside.txt"), b"inside").unwrap();
-        host_fs::write(evidence.join("\\foo"), b"backslash").unwrap();
+        #[cfg(unix)]
+        host_fs::write(evidence.join(std::ffi::OsStr::new("\\foo")), b"backslash").unwrap();
         host_fs::write(temp.path().join("outside.txt"), b"outside").unwrap();
         let mut folder = FolderFS::new(evidence.clone());
         assert!(folder.get_file_by_path("../outside.txt", 0).is_err());
         let inside = folder.get_file_by_path("/inside.txt", 0).unwrap();
-        let backslash = folder.get_file_by_path("/\\foo", 0).unwrap();
-        assert_eq!(folder.read_file_content(&backslash).unwrap(), b"backslash");
+        #[cfg(unix)]
+        {
+            let backslash = folder.get_file_by_path("/\\foo", 0).unwrap();
+            assert_eq!(folder.read_file_content(&backslash).unwrap(), b"backslash");
+        }
         assert!(
             folder
                 .get_file_by_path("/inside.txt", inside.id().saturating_add(1))

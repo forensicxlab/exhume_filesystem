@@ -257,7 +257,7 @@ fn main() {
                 Err(e) => error!("Error serializing inode {} to JSON: {}", file_id, e),
             }
         } else {
-            println!("{}", &filesystem.get_metadata_pretty().unwrap());
+            println!("{}", filesystem.get_metadata_pretty().unwrap());
         }
     }
 
