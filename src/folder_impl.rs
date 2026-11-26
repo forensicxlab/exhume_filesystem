@@ -210,6 +210,10 @@ impl DirectoryCommon for FolderDirectory {
 
 use std::collections::HashMap;
 
+/// A host folder exposed as an evidence filesystem.
+///
+/// Inventory paths use `/` on every host. Host paths remain `PathBuf` values;
+/// their separator must not change how another platform's artefacts are found.
 pub struct FolderFS {
     pub root_path: PathBuf,
     pub path_cache: HashMap<u64, PathBuf>,
@@ -424,7 +428,7 @@ impl Filesystem for FolderFS {
     }
 
     fn path_separator(&self) -> String {
-        std::path::MAIN_SEPARATOR.to_string()
+        "/".to_string()
     }
 
     fn record_count(&mut self) -> u64 {
@@ -500,7 +504,10 @@ impl Filesystem for FolderFS {
     ) -> Result<Self::FileType, Box<dyn Error>> {
         let canonical_root = self.canonical_root()?;
 
-        let relative = Path::new(path.trim_start_matches(std::path::MAIN_SEPARATOR));
+        #[cfg(windows)]
+        let relative = Path::new(path.trim_start_matches(['/', '\\']));
+        #[cfg(not(windows))]
+        let relative = Path::new(path.trim_start_matches('/'));
         for component in relative.components() {
             match component {
                 Component::Normal(_) | Component::CurDir => {}
@@ -653,6 +660,33 @@ impl Filesystem for FolderFS {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_paths_can_reopen_nested_files_on_every_host() {
+        let temporary = tempfile::tempdir().unwrap();
+        let relative = "home/alice/evidence/data.bin";
+        let child_path = temporary.path().join(relative);
+        fs::create_dir_all(child_path.parent().unwrap()).unwrap();
+        fs::write(&child_path, b"forensic bytes").unwrap();
+
+        let mut filesystem = FolderFS::new(temporary.path().to_path_buf());
+        let records = filesystem.enumerate_all_files().unwrap();
+        let child = records
+            .iter()
+            .find(|record| record.name == "data.bin")
+            .unwrap();
+        assert_eq!(child.absolute_path, format!("/{relative}"));
+
+        // A retry opens a new filesystem without the traversal's path cache.
+        let mut reopened = FolderFS::new(temporary.path().to_path_buf());
+        let file = reopened
+            .get_file_by_path(&child.absolute_path, child.identifier)
+            .unwrap();
+        assert_eq!(
+            reopened.read_file_content(&file).unwrap(),
+            b"forensic bytes"
+        );
+    }
 
     #[test]
     fn folder_filesystem_resolves_and_reads_a_child_with_stable_identity() {
