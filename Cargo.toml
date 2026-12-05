@@ -19,6 +19,7 @@ exhume_extfs = "=0.3.0"
 exhume_ntfs = "=0.3.1"
 exhume_exfat = "=0.3.0"
 exhume_apfs = "=0.3.0"
+exhume_zfs = "=0.1.0"
 exhume_partitions = "=0.5.0"
 
 log = "0.4.25"
