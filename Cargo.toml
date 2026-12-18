@@ -1,6 +1,6 @@
 [package]
 name = "exhume_filesystem"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 description = "This exhume module is proposing a standard abstraction layer of a FileSystem, File and Directory for any exhume filesystem modules (extfs, ...)."
@@ -18,8 +18,8 @@ exhume_body = "=0.7.0"
 exhume_extfs = "=0.3.0"
 exhume_ntfs = "=0.3.1"
 exhume_exfat = "=0.3.0"
-exhume_apfs = "=0.3.0"
-exhume_partitions = "=0.5.0"
+exhume_apfs = "=0.4.0"
+exhume_partitions = "=0.6.0"
 
 log = "0.4.25"
 clap = { version = "4.5", features = ["cargo"] }
@@ -39,9 +39,6 @@ signal-hook = "0.3"
 unicode-normalization = "0.1"
 unicode-casefold = "0.2"
 zeroize = "1"
-flate2 = "1"
-lzfse_rust = "0.2"
-lzvn = { package = "lzvn-core", version = "0.1" }
 
 # sha2-asm supports non-Windows x86/x86_64/aarch64 only. Other targets retain
 # RustCrypto's portable backend instead of failing to compile.

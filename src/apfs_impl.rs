@@ -1,19 +1,15 @@
-use crate::decmpfs::{self, Algorithm, DecodeLimits, Storage as DecmpfsStorage};
 use crate::filesystem::{DirectoryCommon, File, FileCommon, FileIdentity, FileKind, Filesystem};
+use exhume_apfs::decmpfs::{self, Algorithm, DecodeLimits, Storage as DecmpfsStorage};
 use exhume_apfs::{
-    APFS, ApfsVolumeSuperblock, DirEntry, FsTree, INODE_HAS_UNCOMPRESSED_SIZE, InodeVal,
-    XattrRecord, XattrStorage, apfs_kind, is_dir_mode,
+    APFS, ApfsVolumeSuperblock, DirEntry, FileReader, FsTree, INODE_HAS_UNCOMPRESSED_SIZE,
+    InodeVal, XattrRecord, XattrStorage, apfs_kind, is_dir_mode,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::error::Error;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 use std::path::Path;
 
-#[path = "apfs_range.rs"]
-mod range;
-
-const MAX_READ_BYTES: u64 = 512 * 1024 * 1024;
 const PACKED_INODE_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 
 #[derive(Debug, Clone)]
@@ -43,14 +39,19 @@ struct WalkCache {
     xattrs: HashMap<u64, Vec<XattrRecord>>,
 }
 
+/// APFS access over the bytes supplied by the acquisition reader.
+///
+/// Payload reads do not perform APFS decryption. They retain crypto metadata and
+/// expose stored extent bytes, which acquisition tools may already have decrypted.
+/// Native encrypted payloads remain ciphertext; AppleFSCompression reads still
+/// require valid compression metadata and data.
 pub struct ApfsFs<T: Read + Seek> {
     pub apfs: APFS<T>,
     pub volume: ApfsVolumeSuperblock,
     pub root_inode_id: u64,
     pub valid_volumes: Vec<(ApfsVolumeSuperblock, u64)>, // (volume, root_inode_id)
     cached_trees: std::collections::HashMap<u32, FsTree>,
-    compressed_cache: Option<((u32, u64), range::CompressedFile)>,
-    data_range_cache: Option<((u32, u64), range::Source)>,
+    content_reader: Option<((u32, u64), FileReader)>,
     walk_cache: Option<WalkCache>,
 }
 
@@ -122,8 +123,7 @@ impl<T: Read + Seek> ApfsFs<T> {
             root_inode_id: selected.1,
             valid_volumes,
             cached_trees: std::collections::HashMap::new(),
-            compressed_cache: None,
-            data_range_cache: None,
+            content_reader: None,
             walk_cache: None,
         })
     }
@@ -262,6 +262,7 @@ fn xattr_metadata_json(record: &XattrRecord) -> Value {
                         Algorithm::Zlib => "zlib",
                         Algorithm::Lzvn => "lzvn",
                         Algorithm::Lzfse => "lzfse",
+                        Algorithm::Lzbitmap => "lzbitmap",
                     };
                     let storage = match header.compression.storage {
                         DecmpfsStorage::Inline => "inline",
@@ -308,33 +309,6 @@ fn xattr_preview(data: &[u8]) -> Value {
             "value": hex::encode(preview),
             "truncated": preview.len() < data.len(),
         }),
-    }
-}
-
-impl ApfsFileRecord {
-    /// Returns the "effective" size by also considering extent coverage.
-    /// This is more robust on variants where the inode fixed header size is missing.
-    fn effective_size<T: std::io::Read + std::io::Seek>(
-        &self,
-        apfs: &mut APFS<T>,
-        fst: &exhume_apfs::FsTree,
-    ) -> u64 {
-        let declared = self.size();
-        if declared > 0 {
-            return declared;
-        }
-
-        let mut ext = fst.file_extents(apfs, self.inode_id).unwrap_or_default();
-        if ext.is_empty() && self.inode.private_id != 0 {
-            ext = fst
-                .file_extents(apfs, self.inode.private_id)
-                .unwrap_or_default();
-        }
-        let mut max_end = 0u64;
-        for e in &ext {
-            max_end = max_end.max(e.logical_addr.saturating_add(e.length_bytes));
-        }
-        max_end
     }
 }
 
@@ -497,23 +471,13 @@ impl<T: Read + Seek> Filesystem for ApfsFs<T> {
     }
 
     fn read_file_content(&mut self, file: &Self::FileType) -> Result<Vec<u8>, Box<dyn Error>> {
-        if let Some(decoded) = self.read_decompressed_file(file)? {
-            return Ok(decoded);
-        }
-        self.ensure_fstree(file.fs_index)?;
-        let size = {
-            let fst = self.cached_trees.get(&file.fs_index).unwrap();
-            file.effective_size(&mut self.apfs, fst)
-        };
-        if size > MAX_READ_BYTES {
-            return Err(format!(
-                "refusing to allocate {} bytes (cap={} bytes)",
-                size, MAX_READ_BYTES
-            )
-            .into());
-        }
-        let len = usize::try_from(size).map_err(|_| "file size does not fit usize")?;
-        self.read_file_slice_with_size(file, 0, len, size)
+        self.ensure_content_reader(file)?;
+        self.content_reader
+            .as_mut()
+            .ok_or("APFS content reader is unavailable")?
+            .1
+            .read_all(&mut self.apfs)
+            .map_err(content_error)
     }
 
     fn read_file_prefix(
@@ -521,19 +485,7 @@ impl<T: Read + Seek> Filesystem for ApfsFs<T> {
         file: &Self::FileType,
         length: usize,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-        if let Some(decoded) = self.read_decompressed_range(file, 0, length)? {
-            return Ok(decoded);
-        }
-        self.ensure_fstree(file.fs_index)?;
-        let size = {
-            let fst = self.cached_trees.get(&file.fs_index).unwrap();
-            file.effective_size(&mut self.apfs, fst)
-        };
-        let to_read = length.min(size as usize);
-        self.read_file_slice_with_size(file, 0, to_read, size)
+        self.read_file_slice(file, 0, length)
     }
 
     fn read_file_slice(
@@ -545,15 +497,13 @@ impl<T: Read + Seek> Filesystem for ApfsFs<T> {
         if length == 0 {
             return Ok(Vec::new());
         }
-        if let Some(decoded) = self.read_decompressed_range(file, offset, length)? {
-            return Ok(decoded);
-        }
-        self.ensure_fstree(file.fs_index)?;
-        let size = {
-            let fst = self.cached_trees.get(&file.fs_index).unwrap();
-            file.effective_size(&mut self.apfs, fst)
-        };
-        self.read_file_slice_with_size(file, offset, length, size)
+        self.ensure_content_reader(file)?;
+        self.content_reader
+            .as_mut()
+            .ok_or("APFS content reader is unavailable")?
+            .1
+            .read_range(&mut self.apfs, offset, length)
+            .map_err(content_error)
     }
 
     fn list_dir(
@@ -708,7 +658,14 @@ impl<T: Read + Seek> Filesystem for ApfsFs<T> {
         identifier: u64,
         context: &mut crate::walk::WalkContext<'_>,
     ) -> crate::walk::WalkResult<Option<Self::FileType>> {
-        let (fs_index, inode_id) = unpack_identifier(identifier)
+        // Walk roots are explicitly volume-qualified, including volume zero.
+        // The legacy get_file decoder treats unqualified IDs as selected-volume
+        // references, so resolve against the roots advertised by walk_roots.
+        let (fs_index, inode_id) = self
+            .valid_volumes
+            .iter()
+            .find(|(volume, id)| pack_identifier(volume.fs_index, *id) == identifier)
+            .map(|(volume, id)| (volume.fs_index, *id))
             .ok_or_else(|| context.source_error("invalid APFS walk root reference"))?;
         self.ensure_fstree(fs_index)
             .map_err(|error| context.source_error(error))?;
@@ -827,84 +784,43 @@ impl<T: Read + Seek> Filesystem for ApfsFs<T> {
 }
 
 impl<T: Read + Seek> ApfsFs<T> {
-    /// Returns decoded AppleFSCompression content when the file carries a
-    /// `com.apple.decmpfs` xattr. A file marked compressed without the xattr is
-    /// an error: silently returning sparse zeroes would corrupt forensic output.
-    fn read_decompressed_file(
-        &mut self,
-        file: &ApfsFileRecord,
-    ) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-        let Some(decmpfs_xattr) = self.read_xattr(file, "com.apple.decmpfs")? else {
-            if file.inode.is_compressed() {
-                return Err(format!(
-                    "APFS inode {} is marked compressed but com.apple.decmpfs is missing",
-                    file.inode_id
-                )
-                .into());
-            }
-            return Ok(None);
-        };
-
-        let header =
-            decmpfs::parse_header(&decmpfs_xattr, DecodeLimits::default()).map_err(|error| {
-                format!(
-                    "failed to parse decmpfs header for APFS inode {}: {}",
-                    file.inode_id, error
-                )
-            })?;
-        let resource_fork = if header.compression.storage == DecmpfsStorage::ResourceFork {
-            self.read_xattr(file, "com.apple.ResourceFork")?
-        } else {
-            None
-        };
-        let decoded = decmpfs::decompress_decmpfs(&decmpfs_xattr, resource_fork.as_deref())
-            .map_err(|error| {
-                format!(
-                    "failed to decode APFS-compressed inode {}: {}",
-                    file.inode_id, error
-                )
-            })?;
-        Ok(Some(decoded))
-    }
-
-    fn read_file_slice_with_size(
-        &mut self,
-        file: &ApfsFileRecord,
-        offset: u64,
-        length: usize,
-        file_size: u64,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-        if is_dir_mode(file.inode.mode) {
-            return Err("requested file content for a directory".into());
-        }
-
-        if offset >= file_size {
-            return Ok(Vec::new());
-        }
+    fn ensure_content_reader(&mut self, file: &ApfsFileRecord) -> Result<(), Box<dyn Error>> {
         let key = (file.fs_index, file.inode_id);
         if self
-            .data_range_cache
+            .content_reader
             .as_ref()
-            .is_none_or(|(id, _)| *id != key)
+            .is_some_and(|(cached, _)| *cached == key)
         {
-            self.ensure_fstree(file.fs_index)?;
-            let fst = self.cached_trees.get(&file.fs_index).unwrap();
-            let mut extents = fst.file_extents(&mut self.apfs, file.inode_id)?;
-            if extents.is_empty() && file.inode.private_id != 0 {
-                extents = fst.file_extents(&mut self.apfs, file.inode.private_id)?;
-            }
-            self.data_range_cache = Some((key, range::Source::stream(file_size, extents)?));
+            return Ok(());
         }
-        let bs = self.apfs.block_size_u64();
-        self.data_range_cache.as_ref().unwrap().1.read(
-            &mut self.apfs.body,
-            bs,
-            offset,
-            length.min(MAX_READ_BYTES as usize),
+        self.content_reader = None;
+        self.ensure_fstree(file.fs_index)?;
+        let tree = self
+            .cached_trees
+            .get(&file.fs_index)
+            .ok_or("APFS filesystem tree is unavailable")?;
+        let reader = FileReader::open_with_xattrs(
+            &mut self.apfs,
+            tree,
+            file.inode_id,
+            &file.inode,
+            &file.xattrs,
         )
+        .map_err(content_error)?;
+        self.content_reader = Some((key, reader));
+        Ok(())
+    }
+}
+
+// The common filesystem boundary exposes unsupported content without making
+// consumers depend on APFS decoder types. Retain the decoder error as the cause.
+fn content_error(error: Box<dyn Error>) -> Box<dyn Error> {
+    match error.downcast::<decmpfs::DecmpfsError>() {
+        Ok(error) if matches!(*error, decmpfs::DecmpfsError::UnsupportedCompressionType(_)) => {
+            Box::new(std::io::Error::new(std::io::ErrorKind::Unsupported, *error))
+        }
+        Ok(error) => error,
+        Err(error) => error,
     }
 }
 
@@ -970,6 +886,107 @@ mod tests {
         assert_eq!(unpack_identifier(packed), Some((3, 42)));
     }
 
+    /// Two volumes share inode numbers and a tiny tree, but have distinct namespaces.
+    fn walk_fixture() -> ApfsFs<std::io::Cursor<Vec<u8>>> {
+        const BLOCK_SIZE: usize = 4096;
+        fn leaf(key: &[u8], value: &[u8]) -> Vec<u8> {
+            let mut block = vec![0; BLOCK_SIZE];
+            block[0x20..0x22].copy_from_slice(&3u16.to_le_bytes()); // root + leaf
+            block[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // one record
+            block[0x2a..0x2c].copy_from_slice(&8u16.to_le_bytes()); // variable TOC
+            block[0x3a..0x3c].copy_from_slice(&(key.len() as u16).to_le_bytes());
+            block[0x3c..0x3e].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            block[0x3e..0x40].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            block[0x40..0x40 + key.len()].copy_from_slice(key);
+            let footer = BLOCK_SIZE - 40;
+            block[footer - value.len()..footer].copy_from_slice(value);
+            block[footer..footer + 4].copy_from_slice(&2u32.to_le_bytes()); // physical
+            block[footer + 4..footer + 8].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+            block
+        }
+
+        let mut blocks = vec![vec![0; BLOCK_SIZE]; 6];
+        let nx = &mut blocks[0];
+        nx[0x20..0x24].copy_from_slice(b"NXSB");
+        nx[0x24..0x28].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        nx[0x28..0x30].copy_from_slice(&6u64.to_le_bytes());
+        nx[0x60..0x68].copy_from_slice(&2u64.to_le_bytes()); // next xid
+        nx[0x6c..0x70].copy_from_slice(&5u32.to_le_bytes()); // checkpoint data blocks
+        nx[0x78..0x80].copy_from_slice(&1u64.to_le_bytes()); // checkpoint data base
+        nx[0xa0..0xa8].copy_from_slice(&7u64.to_le_bytes()); // use checkpoint volumes
+        nx[0xb4..0xb8].copy_from_slice(&1u32.to_le_bytes());
+        nx[0xb8..0xc0].copy_from_slice(&1u64.to_le_bytes());
+        for (block_index, fs_index) in [(1, 0u32), (5, 3u32)] {
+            let volume = &mut blocks[block_index];
+            volume[0x10..0x18].copy_from_slice(&1u64.to_le_bytes()); // xid
+            volume[0x20..0x24].copy_from_slice(b"APSB");
+            volume[0x24..0x28].copy_from_slice(&fs_index.to_le_bytes());
+            volume[0x80..0x88].copy_from_slice(&2u64.to_le_bytes()); // OMAP
+            volume[0x88..0x90].copy_from_slice(&10u64.to_le_bytes()); // tree oid
+            volume[0xf0] = fs_index as u8; // volume UUID
+        }
+        blocks[2][0x30..0x38].copy_from_slice(&3u64.to_le_bytes()); // OMAP tree
+        let mut key = 10u64.to_le_bytes().to_vec();
+        key.extend_from_slice(&1u64.to_le_bytes());
+        let mut mapping = vec![0; 16];
+        mapping[4..8].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        mapping[8..16].copy_from_slice(&4u64.to_le_bytes());
+        blocks[3] = leaf(&key, &mapping);
+        let mut inode = vec![0; 92];
+        inode[0..8].copy_from_slice(&1u64.to_le_bytes()); // root parent
+        inode[8..16].copy_from_slice(&2u64.to_le_bytes()); // private id
+        inode[80..82].copy_from_slice(&0o040755u16.to_le_bytes());
+        blocks[4] = leaf(&exhume_apfs::JKey::to_bytes(2, 3), &inode);
+        let apfs = APFS::new(std::io::Cursor::new(blocks.concat())).unwrap();
+        ApfsFs::new(apfs).unwrap()
+    }
+
+    #[test]
+    fn walk_includes_volume_zero_when_another_volume_is_selected() {
+        let mut fs = walk_fixture();
+        fs.volume = fs.volume_by_index(3).unwrap();
+        // Bare IDs retain their legacy meaning: an inode in the selected volume.
+        assert_eq!(fs.get_file(2).unwrap().fs_index, 3);
+        let mut roots = Vec::new();
+        let report = fs
+            .walk_fs(&crate::walk::WalkOptions::default(), &mut |event| {
+                if let crate::walk::WalkEvent::File(file) = event {
+                    roots.push((
+                        file.absolute_path,
+                        file.identifier,
+                        file.metadata["fs_index"].clone(),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.status, crate::walk::WalkStatus::Complete);
+        assert_eq!(report.directories, 2);
+        assert_eq!(
+            roots,
+            vec![
+                ("/volume_0".into(), 2, json!(0)),
+                ("/volume_3".into(), pack_identifier(3, 2), json!(3)),
+            ]
+        );
+        assert!(fs.walk_cache.is_none());
+        assert_eq!(fs.get_file(2).unwrap().fs_index, 3);
+    }
+
+    #[test]
+    fn walk_reports_unreadable_volume_zero_tree() {
+        let mut fs = walk_fixture();
+        fs.apfs.body.get_mut().truncate(4 * 4096);
+        let error = fs
+            .walk_fs(&crate::walk::WalkOptions::default(), &mut |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind, crate::walk::WalkErrorKind::Source);
+        assert_eq!(error.path, "/volume_0");
+        assert_eq!(error.report.status, crate::walk::WalkStatus::Failed);
+        assert_eq!(error.report.discovered(), 0);
+        assert!(fs.walk_cache.is_none());
+    }
+
     fn inode_with_sizes(uncompressed_size: u64, stream_size: u64) -> InodeVal {
         InodeVal {
             parent_id: 2,
@@ -1007,6 +1024,55 @@ mod tests {
             xattrs: Vec::new(),
         };
         assert_eq!(record.size(), 643);
+    }
+
+    #[test]
+    fn shared_content_reader_preserves_volume_scope_and_error_identity() {
+        fn record(fs_index: u32, inode_id: u64, kind: u32, bytes: &[u8]) -> ApfsFileRecord {
+            let mut data = decmpfs::MAGIC.to_le_bytes().to_vec();
+            data.extend_from_slice(&kind.to_le_bytes());
+            data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            data.push(0xff);
+            data.extend_from_slice(bytes);
+            ApfsFileRecord {
+                fs_index,
+                inode_id,
+                inode: inode_with_sizes(bytes.len() as u64, 0),
+                xattrs: vec![XattrRecord {
+                    owner_id: inode_id,
+                    name: "com.apple.decmpfs".into(),
+                    flags: exhume_apfs::XATTR_DATA_EMBEDDED,
+                    declared_data_len: data.len() as u16,
+                    storage: XattrStorage::Embedded { data },
+                }],
+            }
+        }
+        let mut fs = walk_fixture();
+        let first = record(0, 42, 13, b"hello");
+        let second = record(3, 42, 13, b"world");
+        assert_eq!(fs.read_file_content(&first).unwrap(), b"hello");
+        assert_eq!(fs.read_file_prefix(&second, 3).unwrap(), b"wor");
+        assert_eq!(fs.read_file_slice(&first, 1, 3).unwrap(), b"ell");
+        assert!(fs.read_file_slice(&first, 5, 1).unwrap().is_empty());
+        let unsupported = record(0, 43, 5, b"unused");
+        let error = fs.read_file_prefix(&unsupported, 8).unwrap_err();
+        let error = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(matches!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<decmpfs::DecmpfsError>(),
+            Some(decmpfs::DecmpfsError::UnsupportedCompressionType(5))
+        ));
+        let mut foreign = record(0, 44, 13, b"other");
+        foreign.xattrs[0].owner_id = 999;
+        assert!(
+            fs.read_file_content(&foreign)
+                .unwrap_err()
+                .to_string()
+                .contains("do not belong")
+        );
     }
 
     #[test]
