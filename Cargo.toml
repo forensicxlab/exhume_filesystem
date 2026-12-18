@@ -13,11 +13,11 @@ include = ["Cargo.toml", "LICENSE", "README.md", "src/**/*.rs", "tests/**/*.rs"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-exhume_body = "=0.7.0"
-exhume_extfs = "=0.3.0"
-exhume_ntfs = "=0.3.1"
-exhume_exfat = "=0.3.0"
+serde_json = "1.0.157"
+exhume_body = "=0.7.1"
+exhume_extfs = "=0.3.1"
+exhume_ntfs = "=0.3.2"
+exhume_exfat = "=0.3.1"
 exhume_apfs = "=0.4.0"
 exhume_partitions = "=0.6.0"
 
